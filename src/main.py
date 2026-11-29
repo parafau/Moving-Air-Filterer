@@ -1,17 +1,18 @@
 """
 Air Purifier Bot - Flet app (Android and desktop)
 
-Shows the readings from the mobile air purifier (ESP32) and lets the user set
-the fan speed. For now the readings are simulated (USE_DUMMY_DATA = True).
-When the ESP32 firmware is ready, set USE_DUMMY_DATA = False and put the
-board's IP address in ESP32_URL.
+Shows the live readings from the mobile air purifier (ESP32) and lets the user
+switch the bot on and off. There is no demo data: the dashboard stays empty
+until you type the bot's IP address in the "Bot connection" card and tap Connect.
 
-Planned ESP32 <-> app contract (HTTP + JSON, both on the same Wi-Fi/LAN):
+ESP32 <-> app contract (HTTP + JSON, both on the same Wi-Fi/LAN):
 
-  GET  /status   ->  {"pm25": 42.0, "temp": 29.4, "humidity": 58, "fan": 35,
-                      "battery": 86, "activity": "cleaning", "manual": false}
-                     activity: idle | moving | obstacle | cleaning | returning | charging
-  POST /fan      <-  {"manual": true, "speed": 60}        (speed 0-100)
+  GET  /status  ->  {"pm2_5_ugm3": 42, "temp_c": 29.4, "humidity_pct": 58.0,
+                     "fan_speed": "LOW", "nav_mode": "PID_LEFT_WALL", "on": true, ...}
+                    fan_speed: OFF | LOW | MEDIUM | HIGH
+                    nav_mode:  STANDBY | OFF | PID_* | IT2FLC_* | REFLEX_* | ACTIVE_AIR_SCRUB_STOP
+                    When the bot is asleep it only needs to send {"on": false}.
+  POST /power   <-  {"on": false}      (false = sleep, true = wake up)
 
 Run on PC:   pip install "flet>=1.0"   then   flet run main.py
 Build APK:   flet build apk
@@ -20,12 +21,12 @@ Build APK:   flet build apk
 import asyncio
 import json
 import math
-import random
 import time
+import urllib.parse
 import urllib.request
 from collections import deque
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import NamedTuple
 
 import flet as ft
@@ -33,13 +34,10 @@ import flet as ft
 # ----------------------------------------------------------------------------
 # Settings
 # ----------------------------------------------------------------------------
-USE_DUMMY_DATA = True              # False -> talk to the real ESP32 over LAN
-ESP32_URL = "http://192.168.1.50"  # ESP32 IP address (used when dummy is off)
-POLL_SEC = 2                       # how often the app asks for new readings
-HISTORY_LEN = 30                   # number of readings kept for the history chart
-PM_THRESHOLD = 30                  # auto mode: fan stays off at or below this PM2.5
-CHART_H = 110                      # height of the history chart in pixels
-RING_MAX = 150                     # PM2.5 value where the main ring is full
+POLL_SEC = 2          # how often the app asks the bot for new readings
+HISTORY_LEN = 30      # number of readings kept for the history chart
+CHART_H = 110         # height of the history chart in pixels
+RING_MAX = 150        # PM2.5 value where the main ring is full
 
 # Colours
 BG, SURFACE, LINE, TRACK = "#EDF2F4", "#FFFFFF", "#DCE5E9", "#E3EBEE"
@@ -79,31 +77,43 @@ def aq_band(pm25: float) -> Band:
 
 # What the robot is doing: code -> (title, detail, icon)
 ACTIVITIES = {
+    "off": ("Bot is asleep", "Sensors paused, waiting for the on command", ft.Icons.POWER_SETTINGS_NEW),
     "idle": ("Monitoring air", "Parked, sensors active", ft.Icons.SENSORS),
-    "moving": ("Moving to polluted zone", "Path is clear", ft.Icons.NAVIGATION),
-    "obstacle": ("Obstacle ahead", "Turning to find a clear path", ft.Icons.ALT_ROUTE),
-    "cleaning": ("Cleaning this zone", "Fan is pulling air through the filter", ft.Icons.AIR),
-    "returning": ("Battery low", "Heading to the charger", ft.Icons.BATTERY_ALERT),
-    "charging": ("Charging", "Docked at the charger", ft.Icons.BATTERY_CHARGING_FULL),
+    "moving": ("Patrolling", "Following the wall, path is clear", ft.Icons.NAVIGATION),
+    "obstacle": ("Avoiding obstacle", "Turning to find a clear path", ft.Icons.ALT_ROUTE),
+    "cleaning": ("Cleaning this zone", "Stopped, fan is pulling air through the filter", ft.Icons.AIR),
 }
+
+# The firmware reports the fan as a label; these are its approximate duty cycles.
+FAN_PCT = {"OFF": 0, "LOW": 45, "MEDIUM": 70, "HIGH": 100}
+
+
+def activity_from_nav(mode: str) -> str:
+    """Firmware nav_mode -> one of the ACTIVITIES keys."""
+    mode = mode.upper()
+    if mode == "OFF":
+        return "off"
+    if mode.startswith("ACTIVE_AIR_SCRUB"):
+        return "cleaning"
+    if mode.startswith(("REFLEX", "IT2FLC")):
+        return "obstacle"
+    if mode.startswith("PID"):
+        return "moving"
+    return "idle"
 
 
 def fan_level(pct: float) -> str:
     if pct <= 0:
         return "Off"
-    if pct <= 40:
+    if pct <= 50:
         return "Low"
-    if pct <= 70:
+    if pct <= 75:
         return "Medium"
     return "High"
 
 
-def speed_label(pct: float) -> str:
-    return "Off" if pct <= 0 else f"{int(pct)}% · {fan_level(pct)}"
-
-
 # ----------------------------------------------------------------------------
-# Data layer: one Reading, and two interchangeable "devices"
+# Data layer: one Reading, and the bot on the LAN
 # ----------------------------------------------------------------------------
 @dataclass
 class Reading:
@@ -111,82 +121,9 @@ class Reading:
     temp_c: float
     humidity: float
     fan_pct: int
-    battery_pct: int
     activity: str
-    manual: bool
     timestamp: datetime
-
-
-class DummyDevice:
-    """Pretends to be the ESP32 so the app can be demoed without hardware."""
-
-    CYCLE = ["moving"] * 3 + ["obstacle"] + ["moving"] * 2 + ["cleaning"] * 6
-
-    def __init__(self):
-        self.pm, self.temp, self.hum, self.battery = 38.0, 29.5, 58.0, 95.0
-        self.manual, self.manual_speed = False, 50
-        self.state, self.phase, self.returning_ticks = "active", 0, 0
-
-    def _auto_fan(self) -> int:
-        if self.pm <= PM_THRESHOLD:
-            return 0
-        if self.pm <= 60:
-            return 35
-        if self.pm <= 120:
-            return 65
-        return 100
-
-    def step(self, ts: datetime | None = None) -> Reading:
-        fan = self.manual_speed if self.manual else self._auto_fan()
-
-        # Battery and activity
-        if self.state == "charging":
-            self.battery = min(100.0, self.battery + 3.0)
-            activity = "charging"
-            if self.battery >= 95:
-                self.state = "active"
-        else:
-            self.battery = max(0.0, self.battery - random.uniform(0.1, 0.3))
-            if self.state == "returning":
-                activity = "returning"
-                self.returning_ticks += 1
-                if self.returning_ticks >= 4:
-                    self.state = "charging"
-            elif self.battery <= 15:
-                self.state, self.returning_ticks, activity = "returning", 0, "returning"
-            elif fan == 0:
-                activity = "idle"
-            else:
-                activity = self.CYCLE[self.phase % len(self.CYCLE)]
-                self.phase += 1
-        if activity in ("charging", "returning"):
-            fan = 0
-
-        # Air: daily life adds dust (sometimes a spike), the fan removes it
-        source = random.uniform(-1.0, 1.5)
-        if random.random() < 0.04:
-            source += random.uniform(25, 70)  # cooking, sweeping...
-        removal = (0.015 + 0.07 * fan / 100) * self.pm
-        self.pm = min(300.0, max(5.0, self.pm + source - removal))
-
-        self.temp = min(33.0, max(25.0, self.temp + random.uniform(-0.1, 0.1)))
-        self.hum = min(75.0, max(40.0, self.hum + random.uniform(-0.4, 0.4)))
-
-        return Reading(
-            pm25=self.pm, temp_c=self.temp, humidity=self.hum, fan_pct=fan,
-            battery_pct=round(self.battery), activity=activity, manual=self.manual,
-            timestamp=ts or datetime.now(),
-        )
-
-    def prefill(self, n: int) -> list[Reading]:
-        now = datetime.now()
-        return [self.step(now - timedelta(seconds=POLL_SEC * (n - i))) for i in range(n)]
-
-    async def read(self) -> Reading:
-        return self.step()
-
-    async def set_fan(self, manual: bool, speed: int) -> None:
-        self.manual, self.manual_speed = manual, speed
+    power: bool = True
 
 
 class LanDevice:
@@ -206,20 +143,37 @@ class LanDevice:
         )
         urllib.request.urlopen(req, timeout=3).read()
 
-    def prefill(self, n: int) -> list[Reading]:
-        return []
-
     async def read(self) -> Reading:
         d = await asyncio.to_thread(self._get, "/status")
+        now = datetime.now()
+        if not d.get("on", True):  # asleep: there are no sensor values to show
+            return Reading(0.0, 0.0, 0.0, 0, "off", now, power=False)
         return Reading(
-            pm25=float(d["pm25"]), temp_c=float(d["temp"]), humidity=float(d["humidity"]),
-            fan_pct=int(d["fan"]), battery_pct=int(d["battery"]),
-            activity=str(d["activity"]), manual=bool(d.get("manual", False)),
-            timestamp=datetime.now(),
+            pm25=float(d["pm2_5_ugm3"]), temp_c=float(d["temp_c"]),
+            humidity=float(d["humidity_pct"]),
+            fan_pct=FAN_PCT.get(str(d["fan_speed"]).upper(), 0),
+            activity=activity_from_nav(str(d["nav_mode"])), timestamp=now,
         )
 
-    async def set_fan(self, manual: bool, speed: int) -> None:
-        await asyncio.to_thread(self._post, "/fan", {"manual": manual, "speed": speed})
+    async def set_power(self, on: bool) -> None:
+        await asyncio.to_thread(self._post, "/power", {"on": on})
+
+
+def normalize_url(text: str) -> str | None:
+    """'192.168.1.50' or '192.168.1.50:8080' or 'http://...' -> 'http://192.168.1.50'."""
+    text = text.strip()
+    if not text or any(ch.isspace() for ch in text):
+        return None
+    if "://" not in text:
+        text = "http://" + text
+    try:
+        parts = urllib.parse.urlparse(text)
+        parts.port  # raises ValueError if the port is not a number
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return None
+    return f"{parts.scheme}://{parts.netloc}"
 
 
 # ----------------------------------------------------------------------------
@@ -264,14 +218,16 @@ async def main(page: ft.Page):
     page.theme_mode = ft.ThemeMode.LIGHT
     page.theme = ft.Theme(color_scheme_seed=BRAND)
 
-    device = DummyDevice() if USE_DUMMY_DATA else LanDevice(ESP32_URL)
-    history: deque[Reading] = deque(device.prefill(HISTORY_LEN), maxlen=HISTORY_LEN)
-    ui = {"hold_until": 0.0}  # pause syncing the fan controls right after the user touches them
+    device: LanDevice | None = None  # stays None until the user enters an IP address
+    history: deque[Reading] = deque(maxlen=HISTORY_LEN)
+    # hold_until: pause syncing the power switch right after the user touches it
+    # fails: consecutive failed reads
+    ui = {"hold_until": 0.0, "asleep": False, "fails": 0}
 
     # ---- Header -------------------------------------------------------------
-    updated_text = ft.Text("Waiting for data…", size=12, color=MUTED)
-    conn_dot = ft.Container(width=8, height=8, border_radius=4, bgcolor=WARN)
-    conn_text = ft.Text("Demo data", size=12, color=INK)
+    updated_text = ft.Text("Not connected", size=12, color=MUTED)
+    conn_dot = ft.Container(width=8, height=8, border_radius=4, bgcolor=MUTED)
+    conn_text = ft.Text("Not connected", size=12, color=INK)
     header = ft.Row(
         [
             ft.Column(
@@ -286,6 +242,71 @@ async def main(page: ft.Page):
         ],
         alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
         vertical_alignment=ft.CrossAxisAlignment.CENTER,
+    )
+
+    # ---- Bot connection (IP address) ----------------------------------------
+    try:
+        prefs = ft.SharedPreferences()  # remembers the last IP that worked
+        page.services.append(prefs)
+    except Exception:
+        prefs = None
+
+    ip_field = ft.TextField(
+        label="Bot IP address", hint_text="192.168.1.50", value="",
+        prefix_icon=ft.Icons.ROUTER, keyboard_type=ft.KeyboardType.URL,
+        dense=True, border_radius=12, border_color=LINE, focused_border_color=BRAND,
+        expand=True,
+    )
+    connect_btn = ft.Button("Connect", bgcolor=BRAND, color="#FFFFFF")
+    conn_hint = ft.Text("", size=12, color=MUTED)
+    conn_card = card(
+        ft.Column(
+            [
+                ft.Text("Bot connection", size=16, weight=ft.FontWeight.W_600, color=INK),
+                ft.Text("The phone and the bot must be on the same Wi-Fi.", size=12, color=MUTED),
+                ft.Row([ip_field, connect_btn], spacing=8, vertical_alignment=ft.CrossAxisAlignment.START),
+                conn_hint,
+            ],
+            spacing=8,
+        )
+    )
+
+    # ---- Bot power switch ---------------------------------------------------
+    def hint_for_power(on: bool) -> str:
+        return ("On: the bot drives and cleans by itself."
+                if on else "Off: asleep. Sensors, motors and fan are stopped.")
+
+    power_hint = ft.Text("Connect to the bot to use the switch.", size=12, color=MUTED)
+
+    async def on_power_change(e):
+        on = bool(e.control.value)
+        ui["hold_until"] = time.monotonic() + 3  # don't let a stale reading flip the switch back
+        power_hint.value = hint_for_power(on)
+        show_asleep(waking=on)
+        page.update()
+        try:
+            await device.set_power(on)
+        except Exception:
+            power_switch.value = not on
+            power_hint.value = "Couldn't reach the bot. Try again."
+        page.update()
+
+    power_switch = ft.Switch(value=False, disabled=True, active_color=BRAND, on_change=on_power_change)
+    power_card = card(
+        ft.Row(
+            [
+                ft.Container(
+                    width=48, height=48, border_radius=24, bgcolor=TINT, alignment=ft.Alignment(0, 0),
+                    content=ft.Icon(ft.Icons.POWER_SETTINGS_NEW, color=BRAND, size=26),
+                ),
+                ft.Column(
+                    [ft.Text("Bot power", size=16, weight=ft.FontWeight.W_600, color=INK), power_hint],
+                    spacing=2, expand=True,
+                ),
+                power_switch,
+            ],
+            spacing=14, vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        )
     )
 
     # ---- PM2.5 ring + air quality status -----------------------------------
@@ -312,7 +333,7 @@ async def main(page: ft.Page):
     status_text = ft.Text("--", size=15, weight=ft.FontWeight.W_600)
     status_pill = ft.Container(
         content=status_text, padding=ft.Padding.symmetric(horizontal=16, vertical=6),
-        border_radius=20, bgcolor=GOOD,
+        border_radius=20, bgcolor=TRACK,
     )
     advice_text = ft.Text("", size=14, color=MUTED, text_align=ft.TextAlign.CENTER)
     hero_card = card(
@@ -342,86 +363,11 @@ async def main(page: ft.Page):
         )
     )
 
-    # ---- Stat tiles: temperature, humidity, battery, fan speed ---------------
+    # ---- Stat tiles: temperature, humidity, fan speed ------------------------
     temp_tile, temp_value, temp_detail = stat_tile(ft.Icons.THERMOSTAT, "Temperature")
     hum_tile, hum_value, hum_detail = stat_tile(ft.Icons.WATER_DROP, "Humidity")
-    battery_bar, fan_bar = bar(GOOD), bar(BRAND)
-    bat_tile, bat_value, bat_detail = stat_tile(ft.Icons.BATTERY_FULL, "Battery", battery_bar)
+    fan_bar = bar(BRAND)
     fan_tile, fan_value, fan_detail = stat_tile(ft.Icons.AIR, "Fan speed", fan_bar)
-
-    # ---- Fan control --------------------------------------------------------
-    def hint_for(manual: bool) -> str:
-        return ("Manual: the purifier keeps the speed you set."
-                if manual else "Auto: the purifier sets the fan from the PM2.5 level.")
-
-    fan_hint = ft.Text(hint_for(False), size=12, color=MUTED)
-    speed_text = ft.Text("Off", size=15, weight=ft.FontWeight.W_600, color=INK)
-
-    async def send_fan(manual: bool, speed: int):
-        ui["hold_until"] = time.monotonic() + 3
-        try:
-            await device.set_fan(manual, speed)
-            fan_hint.value = hint_for(manual)
-        except Exception:
-            fan_hint.value = "Couldn't reach the purifier. Try again."
-        page.update()
-
-    def on_slide(e):
-        speed_text.value = speed_label(e.control.value)
-        page.update()
-
-    async def on_slide_end(e):
-        await send_fan(True, int(e.control.value))
-
-    slider = ft.Slider(
-        min=0, max=100, divisions=20, value=0, label="{value}%",
-        active_color=BRAND, disabled=True, on_change=on_slide, on_change_end=on_slide_end,
-    )
-
-    def preset(name: str, pct: int) -> ft.Button:
-        async def on_click(e):
-            slider.value = pct
-            speed_text.value = speed_label(pct)
-            page.update()
-            await send_fan(True, pct)
-
-        return ft.Button(name, expand=True, disabled=True, on_click=on_click)
-
-    presets = [preset("Off", 0), preset("Low", 35), preset("Medium", 65), preset("High", 100)]
-
-    def show_mode(manual: bool):
-        manual_switch.value = manual
-        slider.disabled = not manual
-        for b in presets:
-            b.disabled = not manual
-        fan_hint.value = hint_for(manual)
-
-    async def on_mode_change(e):
-        manual = bool(e.control.value)
-        show_mode(manual)
-        page.update()
-        await send_fan(manual, int(slider.value))
-
-    manual_switch = ft.Switch(label="Manual", value=False, active_color=BRAND, on_change=on_mode_change)
-    fan_card = card(
-        ft.Column(
-            [
-                ft.Row(
-                    [ft.Text("Fan control", size=16, weight=ft.FontWeight.W_600, color=INK), manual_switch],
-                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                ),
-                ft.Row(
-                    [ft.Text("Set speed", size=13, color=MUTED), speed_text],
-                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                ),
-                slider,
-                ft.Row(presets, spacing=8),
-                fan_hint,
-            ],
-            spacing=8,
-        )
-    )
 
     # ---- Air quality history ------------------------------------------------
     hist_bars = ft.Row(spacing=2, height=CHART_H, vertical_alignment=ft.CrossAxisAlignment.END)
@@ -444,18 +390,72 @@ async def main(page: ft.Page):
     )
 
     # ---- Rendering ----------------------------------------------------------
-    def set_connection(online: bool):
-        if online:
+    def set_connection(state: str):
+        """state: none | connecting | online | offline"""
+        if state == "online":
             conn_dot.bgcolor, conn_text.value = GOOD, "Connected"
-        else:
+            conn_hint.value = f"Connected to {device.base}"
+        elif state == "connecting":
+            conn_dot.bgcolor, conn_text.value = WARN, "Connecting…"
+            conn_hint.value = f"Connecting to {device.base}…"
+        elif state == "offline":
             conn_dot.bgcolor, conn_text.value = BAD, "Offline, retrying"
+            conn_hint.value = (f"Can't get data from {device.base}. Check the IP address and "
+                               "that the phone is on the same Wi-Fi.")
+        else:
+            conn_dot.bgcolor, conn_text.value = MUTED, "Not connected"
+            conn_hint.value = "Enter the bot's IP address and tap Connect."
+
+    def blank_values():
+        for value, d in ((temp_value, temp_detail), (hum_value, hum_detail), (fan_value, fan_detail)):
+            value.value, d.value = "--", "--"
+        fan_bar.value = 0
+
+    def show_blank(status: str, advice: str, updated: str):
+        """No live values to show (not connected, connecting, or offline)."""
+        ui["asleep"] = False
+        ring.value, ring.color = 0, TRACK
+        pm_value.value = "--"
+        status_pill.bgcolor = TRACK
+        status_text.value, status_text.color = status, MUTED
+        advice_text.value = advice
+        updated_text.value = updated
+        activity_title.value, activity_detail.value = "--", ""
+        activity_icon.content = ft.Icon(ft.Icons.SENSORS, color=BRAND, size=26)
+        blank_values()
+        render_history()
+
+    def show_asleep(waking: bool = False):
+        """Sleep screen: no sensor values, just the power state."""
+        ui["asleep"] = True
+        ring.value, ring.color = 0, TRACK
+        pm_value.value = "--"
+        status_pill.bgcolor = TRACK
+        status_text.value, status_text.color = ("Waking up…" if waking else "Asleep"), MUTED
+        advice_text.value = ("Waiting for the first readings." if waking
+                             else "Sensors are paused. Switch the bot on to wake it up.")
+        updated_text.value = "Waking up…" if waking else "Bot is off"
+        title, detail, icon = ACTIVITIES["off"]
+        if waking:
+            title, detail = "Waking up", "Starting sensors and motors"
+        activity_title.value, activity_detail.value = title, detail
+        activity_icon.content = ft.Icon(icon, color=BRAND, size=26)
+        for value, d in ((temp_value, temp_detail), (hum_value, hum_detail), (fan_value, fan_detail)):
+            value.value, d.value = "--", "Asleep"
+        fan_bar.value = 0
+        render_history()
 
     def render_history():
         points = list(history)
+        if ui["asleep"]:
+            hist_bars.controls = []
+            hist_from.value = hist_to.value = ""
+            hist_low.value, hist_avg.value, hist_high.value = "Readings paused while the bot is asleep", "", ""
+            return
         if not points:
             hist_bars.controls = []
             hist_from.value = hist_to.value = ""
-            hist_low.value, hist_avg.value, hist_high.value = "Collecting readings…", "", ""
+            hist_low.value, hist_avg.value, hist_high.value = "No readings yet", "", ""
             return
         values = [p.pm25 for p in points]
         top = max(90.0, max(values) * 1.1)
@@ -473,6 +473,17 @@ async def main(page: ft.Page):
         hist_high.value = f"High {max(values):.0f}"
 
     def render(r: Reading):
+        # The switch follows the bot, unless the user just flipped it
+        if time.monotonic() >= ui["hold_until"]:
+            power_switch.value = r.power
+            power_hint.value = hint_for_power(r.power)
+
+        # Asleep (or still waking): show no sensor values
+        if not (power_switch.value and r.power):
+            show_asleep(waking=bool(power_switch.value))
+            return
+        ui["asleep"] = False
+
         # Air quality
         band = aq_band(r.pm25)
         ring.value = min(r.pm25 / RING_MAX, 1.0)
@@ -493,39 +504,83 @@ async def main(page: ft.Page):
         temp_detail.value = "Cool" if r.temp_c < 20 else "Comfortable" if r.temp_c <= 30 else "Warm"
         hum_value.value = f"{r.humidity:.0f} %"
         hum_detail.value = "Dry" if r.humidity < 40 else "Comfortable" if r.humidity <= 60 else "Humid"
-        bat_value.value = f"{r.battery_pct} %"
-        battery_bar.value = r.battery_pct / 100
-        battery_bar.color = GOOD if r.battery_pct > 30 else WARN if r.battery_pct > 15 else BAD
-        bat_detail.value = {"charging": "Charging", "returning": "Low, heading to charger"}.get(
-            r.activity, "On battery")
         fan_value.value = f"{r.fan_pct} %"
         fan_bar.value = r.fan_pct / 100
-        fan_detail.value = f"{fan_level(r.fan_pct)} · {'manual' if r.manual else 'auto'}"
-
-        # Fan controls follow the device, unless the user just changed them
-        if time.monotonic() >= ui["hold_until"]:
-            show_mode(r.manual)
-            slider.value = r.fan_pct
-            speed_text.value = speed_label(r.fan_pct)
+        fan_detail.value = f"{fan_level(r.fan_pct)} · auto"
 
         render_history()
 
+    async def poll_once() -> bool:
+        dev = device
+        if dev is None:
+            return False
+        try:
+            reading = await dev.read()
+        except Exception:
+            reading = None
+        if dev is not device:
+            return False  # the user entered another IP while we were waiting
+
+        if reading is None:
+            ui["fails"] += 1
+            set_connection("offline")
+            # Never leave old numbers on screen as if they were live
+            if ui["fails"] >= 2 or not history:
+                show_blank("No connection", "Can't reach the bot. Check the IP address and Wi-Fi.", "Offline")
+        else:
+            ui["fails"] = 0
+            set_connection("online")
+            if reading.power and power_switch.value:
+                history.append(reading)
+            render(reading)
+        page.update()
+        return reading is not None
+
     async def poll_loop():
         while True:
-            try:
-                reading = await device.read()
-            except Exception:
-                reading = None
-            if reading is not None:
-                history.append(reading)
-                render(reading)
-            set_connection(reading is not None)
-            page.update()
+            await poll_once()
             await asyncio.sleep(POLL_SEC)
 
+    async def on_connect(e=None):
+        nonlocal device
+        url = normalize_url(ip_field.value or "")
+        if url is None:
+            ip_field.error = "Enter an IP address like 192.168.1.50"
+            page.update()
+            return
+        ip_field.error = None
+        device = LanDevice(url)
+        history.clear()
+        ui["hold_until"], ui["fails"] = 0.0, 0
+        power_switch.disabled = False
+        set_connection("connecting")
+        show_blank("Connecting…", "Waiting for the first reading from the bot.", "Connecting…")
+        page.update()
+        if await poll_once() and prefs is not None:
+            try:
+                await asyncio.wait_for(prefs.set("bot_ip", ip_field.value.strip()), 2)
+            except Exception:
+                pass  # not being able to remember the IP is not worth an error
+
+    ip_field.on_submit = on_connect
+    connect_btn.on_click = on_connect
+
+    async def connect_to_saved_ip():
+        # reconnect to the last IP that worked, if there is one
+        if prefs is None:
+            return
+        try:
+            saved = await asyncio.wait_for(prefs.get("bot_ip"), 2)
+        except Exception:
+            return
+        if saved and not ip_field.value:
+            ip_field.value = str(saved)
+            page.update()
+            await on_connect()
+
     # ---- Layout -------------------------------------------------------------
-    set_connection(True)
-    render_history()
+    set_connection("none")
+    show_blank("Not connected", "Enter the bot's IP address above and tap Connect.", "Not connected")
     page.add(
         ft.SafeArea(
             expand=True,
@@ -537,11 +592,12 @@ async def main(page: ft.Page):
                         content=ft.Column(
                             [
                                 header,
+                                conn_card,
+                                power_card,
                                 hero_card,
                                 activity_card,
                                 ft.Row([temp_tile, hum_tile], spacing=12),
-                                ft.Row([bat_tile, fan_tile], spacing=12),
-                                fan_card,
+                                ft.Row([fan_tile], spacing=12),
                                 history_card,
                             ],
                             spacing=12,
@@ -553,6 +609,7 @@ async def main(page: ft.Page):
         )
     )
     page.run_task(poll_loop)
+    page.run_task(connect_to_saved_ip)
 
 
 if __name__ == "__main__":

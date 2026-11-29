@@ -25,3 +25,7 @@ build/
 
 # macOS
 .DS_Store
+
+#tests/builds
+/tests/build
+/tests/.flet
