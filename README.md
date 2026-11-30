@@ -1,4 +1,4 @@
-# Navutkarsh app
+# Mobile_Air_Filter_App
 
 To run the app with actual connected communication with the esp,
 set 
